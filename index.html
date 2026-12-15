@@ -58,6 +58,8 @@
 
   let ws = null, waiting = false;
   let ctx = null, micStream = null, micOn = false, nextTime = 0, rate = 24000;
+  let playbackEndMic = false, lastPlaybackEnded = null, cancelPlaybackWait = null;
+  let captureStart = null, latency = null;
   if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { $("voice").checked = false; $("voice").disabled = true; }
 
   const status = t => { $("status").textContent = t || ""; };
@@ -89,16 +91,55 @@
     await ctx.resume();
     micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     const source = ctx.createMediaStreamSource(micStream);
-    const processor = ctx.createScriptProcessor(4096, 1, 1);
-    const mute = ctx.createGain(); mute.gain.value = 0;
-    source.connect(processor); processor.connect(mute); mute.connect(ctx.destination);
-    processor.onaudioprocess = e => {
-      if (!micOn || !ws || ws.readyState !== 1) return;
-      ws.send(toPcm16k(e.inputBuffer.getChannelData(0), ctx.sampleRate).buffer);
-    };
+    const audio = ctx;
+    function send(samples, start) {
+      if (!micOn || ctx !== audio || !ws || ws.readyState !== 1) return;
+      if (start < listenAt) {
+        samples = samples.subarray(Math.ceil((listenAt - start) * audio.sampleRate));
+        if (samples.length < audio.sampleRate / 16000) return;
+        start = listenAt;
+      }
+      if (captureStart === null) captureStart = start;
+      ws.send(toPcm16k(samples, audio.sampleRate).buffer);
+    }
+    // 20 ms packets on the audio thread instead of 4096 samples on the UI thread.
+    let processor;
+    if (audio.audioWorklet) {
+      const module = new Blob([`class Capture extends AudioWorkletProcessor {
+        constructor() { super(); this.data = new Float32Array(Math.round(sampleRate / 50)); this.n = 0; }
+        process(inputs) {
+          const input = inputs[0][0];
+          if (!input) return true;
+          for (let i = 0; i < input.length; i++) {
+            if (!this.n) this.start = currentTime + i / sampleRate;
+            this.data[this.n++] = input[i];
+            if (this.n === this.data.length) {
+              this.port.postMessage({ samples: this.data, start: this.start }); this.n = 0;
+            }
+          }
+          return true;
+        }
+      } registerProcessor('capture', Capture);`], {type: 'text/javascript'});
+      const url = URL.createObjectURL(module);
+      try {
+        await audio.audioWorklet.addModule(url);
+        processor = new AudioWorkletNode(audio, 'capture');
+        processor.port.onmessage = e => send(e.data.samples, e.data.start);
+      } catch { /* Older browsers or restrictive content policies use the fallback. */ }
+      finally { URL.revokeObjectURL(url); }
+    }
+    if (!processor) {
+      processor = audio.createScriptProcessor(1024, 1, 1);
+      processor.onaudioprocess = e => send(e.inputBuffer.getChannelData(0), audio.currentTime - e.inputBuffer.duration);
+    }
+    const mute = audio.createGain(); mute.gain.value = 0;
+    source.connect(processor); processor.connect(mute); mute.connect(audio.destination);
   }
+  let listenAt = Infinity;
   function closeAudio() {
     micOn = false;
+    if (cancelPlaybackWait) cancelPlaybackWait();
+    lastPlaybackEnded = cancelPlaybackWait = captureStart = latency = null;
     if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
     if (ctx) { ctx.close().catch(() => {}); ctx = null; }
   }
@@ -113,14 +154,38 @@
     const node = ctx.createBufferSource();
     node.buffer = audioBuffer; node.connect(ctx.destination);
     nextTime = Math.max(nextTime, ctx.currentTime + 0.05);
+    if (latency) {
+      if (captureStart !== null && Number.isFinite(latency.speech_end_ms)) {
+        latency.stop_to_playback_ms = Math.round((nextTime - captureStart) * 1000 - latency.speech_end_ms);
+      }
+      console.info('[latency]', latency);
+      latency = null;
+    }
+    if (playbackEndMic) {
+      lastPlaybackEnded = new Promise(resolve => {
+        node.onended = () => resolve(performance.now());
+        cancelPlaybackWait = () => resolve(null);
+      });
+    }
     node.start(nextTime); nextTime += audioBuffer.duration;
   }
-  async function startListening() {
-    while (ctx && ctx.currentTime < nextTime) await sleep(80);   // let the bot finish speaking
-    await sleep(250);                                            // and its echo die away
-    if (!ws || ws.readyState !== 1) return;
+  async function startListening(echoDelayMs) {
+    const connection = ws, playing = ctx;
+    const delay = Number.isFinite(echoDelayMs) ? echoDelayMs : 250;
+    if (playbackEndMic && lastPlaybackEnded) {
+      const endedAt = await lastPlaybackEnded;
+      if (endedAt === null) return;
+      const remaining = endedAt + delay - performance.now();
+      if (remaining > 0) await sleep(Math.ceil(remaining));
+    } else {
+      while (ctx === playing && playing && playing.currentTime < nextTime) await sleep(80);
+      await sleep(delay);
+    }
+    if (!connection || ws !== connection || !playing || ctx !== playing || connection.readyState !== WebSocket.OPEN) return;
+    captureStart = null;
+    listenAt = playing.currentTime;
     micOn = true; status("Listening… speak now.");
-    ws.send(JSON.stringify({ type: "mic_ready" }));
+    connection.send(JSON.stringify({ type: "mic_ready" }));
   }
 
   function answer(text) {
@@ -191,15 +256,25 @@
     ws.onmessage = ev => {
       if (typeof ev.data !== "string") { play(ev.data); return; }
       const m = JSON.parse(ev.data);
-      if (m.type === "started") { started = true; setLive(true); add("", wantVoice ? "Call connected. Wait for the bot, then speak." : "Call connected."); }
+      if (m.type === "started") {
+        started = true;
+        playbackEndMic = m.playback_end_mic === true;
+        setLive(true); add("", wantVoice ? "Call connected. Wait for the bot, then speak." : "Call connected.");
+      }
       else if (m.type === "bot") { add("Bot", m.text); }
       else if (m.type === "audio") { rate = m.rate; }
+      else if (m.type === "latency") { latency = m; }
       else if (m.type === "listen") {
-        if (m.voice) { startListening(); }
-        else { waiting = true; status("Type your answer."); $("text").disabled = false; $("send").disabled = false; $("text").focus(); }
+        if (m.voice) { startListening(m.echo_delay_ms); }
+        else {
+          micOn = false; waiting = true;
+          status(m.speech_failed ? "Speech input unavailable. Please type your answer." : "Type your answer.");
+          $("text").placeholder = "Type your answer";
+          $("text").disabled = false; $("send").disabled = false; $("text").focus();
+        }
       }
       else if (m.type === "heard") { micOn = false; status(""); add("You", m.text || "(nothing heard)"); }
-      else if (m.type === "notice") { status(m.text); }
+      else if (m.type === "notice") { add("", m.text); }
       else if (m.type === "end") {
         const why = { wrong_code: "Wrong access code.",
                       busy: "Line busy: someone else is on a call. Try again in a few minutes.",
