@@ -1,6 +1,5 @@
-# GP intake call simulator (page only)
+# GP Call Simulator — old link
 
-A practice phone line for the GP intake bot. Fake patients only. This repo holds just the web page;
-the bot runs on a separate server and needs an access code.
+This GitHub Pages site only redirects existing bookmarks to [the simulator on Render](https://garlicbread-sim-45qj.onrender.com/). It has no call interface or server configuration.
 
-Edit `config.js` to change which server the page talks to.
+Maintain the UI and backend together in `garlicbread-sim-server`. Do not copy the simulator into this repository. Keep Pages enabled only while old bookmarks need to work.
